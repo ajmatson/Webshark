@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebShark - PCAP Viewer</title>
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;font:12px "Segoe UI",Helvetica,Arial,sans-serif;background:#fff;color:#000}
+button{font:inherit;background:linear-gradient(#fff,#e3e3e3);border:1px solid #999;border-radius:3px;padding:3px 9px;cursor:pointer}
+button:hover{background:#d6e6fb}
+.bar{display:flex;gap:6px;align-items:center;padding:4px 6px;background:linear-gradient(#fafafa,#e6e6e6);border-bottom:1px solid #bbb}
+.brand{font-weight:bold;color:#1d4e89;margin-right:6px}
+#flt{flex:1;font:13px Consolas,monospace;padding:4px 6px;border:1px solid #888}
+#flt.ok{background:#d9ffd9}#flt.bad{background:#ffd9d9}
+.pane{overflow:auto;border-bottom:2px solid #bbb;min-height:0}
+#list{flex:0 0 40%;position:relative}
+#det{flex:0 0 30%;padding:4px 6px}
+#hex{flex:1;font:12px Consolas,monospace;padding:4px 6px;background:#fafafa}
+.g{display:grid;grid-template-columns:60px 95px 160px 160px 80px 65px 1fr;white-space:nowrap;height:20px;line-height:20px;font:12px Consolas,monospace;padding:0 4px;overflow:hidden}
+.hdr{position:sticky;top:0;z-index:2;background:linear-gradient(#fff,#e8e8e8);font:600 12px "Segoe UI",sans-serif;border-bottom:1px solid #aaa}
+#rows{position:relative}
+.r{position:absolute;left:0;right:0}
+.sel{background:#3874d8!important;color:#fff!important}
+details{margin-left:12px}
+summary{cursor:pointer;padding:1px 0}
+.leaf{margin-left:24px;padding:1px 0;cursor:pointer}
+.leaf:hover,summary:hover{background:#eef4fc}
+.hl{background:#ffe066}
+#hex div{height:16px;line-height:16px}
+#st{padding:3px 8px;background:#f0f0f0;border-top:1px solid #bbb}
+#rules{display:none;position:fixed;inset:0;background:rgba(0,0,0,.35);align-items:center;justify-content:center}
+#rules .box{background:#fff;padding:12px;border:1px solid #888;width:min(780px,95vw);max-height:80vh;overflow:auto}
+.rr{display:grid;grid-template-columns:24px 120px 1fr 44px 44px 30px;gap:6px;align-items:center;margin-bottom:4px}
+.rr input[type=text]{font:12px Consolas,monospace;padding:3px}
+.rr .bad{border-color:#c00;background:#fee}
+</style>
+</head>
+<body>
+<div class="bar">
+  <span class="brand">WebShark</span>
+  <button id="open">Open...</button>
+  <input type="file" id="file" accept=".pcap,.pcapng,.cap" hidden>
+  <input id="flt" placeholder="Display filter, e.g.  tcp.port == 443 && !dns   or   ip.addr == 10.0.0.0/8   or   frame contains &quot;GET&quot;" spellcheck="false">
+  <button id="apply">Apply</button>
+  <button id="clr">Clear</button>
+  <button id="colorf" title="Add a coloring rule using the current filter">Color by filter</button>
+  <button id="rulesBtn">Coloring rules</button>
+  <button id="exp">Export displayed...</button>
+</div>
+<div class="pane" id="list">
+  <div class="g hdr"><div>No.</div><div>Time</div><div>Source</div><div>Destination</div><div>Protocol</div><div>Length</div><div>Info</div></div>
+  <div id="rows"></div>
+</div>
+<div class="pane" id="det"></div>
+<div class="pane" id="hex"></div>
+<div id="st"></div>
+
+<div id="rules"><div class="box">
+  <h3 style="margin:0 0 8px">Coloring rules (first match wins)</h3>
+  <div id="rl"></div>
+  <div style="margin-top:8px;display:flex;gap:6px">
+    <button id="addr">Add rule</button><button id="resetr">Reset defaults</button>
+    <span style="flex:1"></span><button id="closer">Done</button>
+  </div>
+</div></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c]);
+const RH=20, TD=new TextDecoder(), PAL=['#ffd9d9','#d9ffd9','#d9e6ff','#fff3c4','#f0d9ff'];
+const DEF=[
+  ['Bad TCP','tcp.analysis.retransmission==1 || tcp.flags.reset==1','#000000','#ff5555'],
+  ['TCP SYN/FIN/RST','tcp.flags.syn==1 || tcp.flags.fin==1','#d9d9d9','#000000'],
+  ['HTTP','http','#e4ffc7','#000000'],
+  ['DNS','dns','#e6f2ff','#000000'],
+  ['TCP','tcp','#e7e6ff','#000000'],
+  ['UDP','udp','#daeeff','#000000'],
+  ['ICMP','icmp','#fce0ff','#000000'],
+  ['ARP','arp','#fffbd1','#000000']
+];
+const mk=([n,f,bg,fg])=>({n,f,bg,fg,on:true});
+let rules=DEF.map(mk), PK=[], VIS=[], sel=-1, pred=()=>true, fileName='', hl=null;
+
+/* ---------- capture file parsing (classic pcap + pcapng) ---------- */
+function parseCap(buf){
+  const dv=new DataView(buf), d=new Uint8Array(buf), out=[];
+  if(buf.byteLength<24) throw Error('File too small');
+  const mle=dv.getUint32(0,true), mbe=dv.getUint32(0,false), CL=[0xa1b2c3d4,0xa1b23c4d];
+  if(CL.includes(mle)||CL.includes(mbe)){
+    const le=CL.includes(mle), nano=(le?mle:mbe)===0xa1b23c4d, link=dv.getUint32(20,le), U=nano?1e9:1e6;
+    for(let o=24;o+16<=d.length;){
+      const cl=dv.getUint32(o+8,le), ol=dv.getUint32(o+12,le), ts=dv.getUint32(o,le)+dv.getUint32(o+4,le)/U;
+      o+=16; if(o+cl>d.length) break;
+      out.push({t:ts,data:d.subarray(o,o+cl),orig:ol,link}); o+=cl;
+    }
+  } else if(mle===0x0a0d0d0a){
+    let le=true, ifs=[];
+    for(let o=0;o+12<=d.length;){
+      const bt=dv.getUint32(o,le);
+      if(bt===0x0a0d0d0a){ le=dv.getUint32(o+8,true)===0x1a2b3c4d; ifs=[]; }
+      const bl=dv.getUint32(o+4,le);
+      if(bl<12||o+bl>d.length) break;
+      const b=o+8, end=o+bl-4;
+      if(bt===1){
+        let U=1e6;
+        for(let q=b+8;q+4<=end;){
+          const code=dv.getUint16(q,le), ln=dv.getUint16(q+2,le);
+          if(code===0) break;
+          if(code===9){ const v=d[q+4]; U=v&0x80?2**(v&0x7f):10**v; }
+          q+=4+((ln+3)&~3);
+        }
+        ifs.push({link:dv.getUint16(b,le),U});
+      } else if(bt===6){
+        const it=ifs[dv.getUint32(b,le)]||{link:1,U:1e6}, cl=dv.getUint32(b+12,le);
+        out.push({t:(dv.getUint32(b+4,le)*4294967296+dv.getUint32(b+8,le))/it.U,data:d.subarray(b+20,b+20+cl),orig:dv.getUint32(b+16,le),link:it.link});
+      } else if(bt===3){
+        const ol=dv.getUint32(b,le), it=ifs[0]||{link:1};
+        out.push({t:0,data:d.subarray(b+4,Math.min(end,b+4+ol)),orig:ol,link:it.link});
+      }
+      o+=bl;
+    }
+  } else throw Error('Not a pcap or pcapng file');
+  return out;
+}
+
+/* ---------- dissection ---------- */
+const seen=new Set();
+const m4=(d,o)=>`${d[o]}.${d[o+1]}.${d[o+2]}.${d[o+3]}`;
+const m6=(d,o)=>{
+  const g=[]; for(let i=0;i<16;i+=2) g.push(((d[o+i]<<8)|d[o+i+1]).toString(16));
+  let best=-1,bl=0;
+  for(let i=0;i<8;){ if(g[i]==='0'){ let j=i; while(j<8&&g[j]==='0')j++; if(j-i>bl&&j-i>1){bl=j-i;best=i;} i=j; } else i++; }
+  return best<0?g.join(':'):g.slice(0,best).join(':')+'::'+g.slice(best+bl).join(':');
+};
+const mac=(d,o)=>Array.from(d.subarray(o,o+6),b=>b.toString(16).padStart(2,'0')).join(':');
+const node=(t,r,c)=>({t,r,c:c||[]});
+
+function dissect(p,no){
+  const d=p.data, L=p.link, pr=new Set(['frame']), tree=[];
+  const f={'frame.number':no,'frame.len':p.orig,'frame.cap_len':d.length};
+  const u16=o=>(d[o]<<8)|d[o+1], u32=o=>((d[o]<<24)|(d[o+1]<<16)|(d[o+2]<<8)|d[o+3])>>>0;
+  let src='',dst='',proto='?',info='',et=-1,o=0;
+
+  function nm(o,p){
+    const s=[]; let end=p,j=p,jumped=false;
+    for(let g=0;g<64&&j<d.length;g++){
+      const l=d[j];
+      if(l===0){ if(!jumped) end=j+1; break; }
+      if((l&0xc0)===0xc0){ if(!jumped) end=j+2; j=o+(((l&0x3f)<<8)|d[j+1]); jumped=true; continue; }
+      s.push(TD.decode(d.subarray(j+1,j+1+l))); j+=l+1; if(!jumped) end=j;
+    }
+    return [s.join('.'),end];
+  }
+  function dns(o,e){
+    const id=u16(o), fl=u16(o+2), qd=u16(o+4), an=u16(o+6), rsp=fl>>15;
+    pr.add('dns'); proto='DNS'; f['dns.id']=id; f['dns.flags.response']=rsp;
+    let q='',qt=0,p=o+12;
+    if(qd){ [q,p]=nm(o,p); qt=u16(p); p+=4; f['dns.qry.name']=q; f['dns.qry.type']=qt; }
+    const TY={1:'A',2:'NS',5:'CNAME',12:'PTR',15:'MX',16:'TXT',28:'AAAA',33:'SRV',65:'HTTPS'};
+    info=`Standard query ${rsp?'response ':''}0x${id.toString(16).padStart(4,'0')} ${TY[qt]||'Type'+qt} ${q}`;
+    for(let i=0;rsp&&i<an&&i<4&&p<e;i++){
+      const r=nm(o,p); p=r[1];
+      const ty=u16(p), rl=u16(p+8), rd=p+10;
+      if(ty===1) info+=` A ${m4(d,rd)}`; else if(ty===28) info+=` AAAA ${m6(d,rd)}`;
+      p=rd+rl;
+    }
+  }
+  function tcp(o,e){
+    const sp=u16(o), dp=u16(o+2), sq=u32(o+4), ak=u32(o+8), hl=(d[o+12]>>4)*4, fg=d[o+13], wn=u16(o+14), pl=Math.max(0,e-o-hl);
+    const key=src+':'+sp+'>'+dst+':'+dp+' '+sq+' '+pl;
+    const rt=pl>0&&seen.has(key); if(pl>0) seen.add(key);
+    Object.assign(f,{'tcp.srcport':sp,'tcp.dstport':dp,'tcp.port':[sp,dp],'tcp.seq':sq,'tcp.ack':ak,'tcp.window':wn,'tcp.len':pl,'tcp.analysis.retransmission':rt?1:0});
+    const F=[['fin','FIN',1],['syn','SYN',2],['reset','RST',4],['push','PSH',8],['ack','ACK',16],['urg','URG',32]];
+    F.forEach(([k,,b])=>f['tcp.flags.'+k]=fg&b?1:0);
+    const fs=F.filter(x=>fg&x[2]).map(x=>x[1]).join(', ')||'None';
+    pr.add('tcp'); proto='TCP';
+    info=`${sp} ? ${dp} [${fs}] Seq=${sq} Ack=${ak} Win=${wn} Len=${pl}`+(rt?' [TCP Retransmission]':'');
+    tree.push(node(`Transmission Control Protocol, Src Port: ${sp}, Dst Port: ${dp}, Seq: ${sq}, Ack: ${ak}`,[o,o+hl],[
+      node(`Source Port: ${sp}`,[o,o+2]),node(`Destination Port: ${dp}`,[o+2,o+4]),
+      node(`Sequence Number: ${sq}`,[o+4,o+8]),node(`Acknowledgment Number: ${ak}`,[o+8,o+12]),
+      node(`Flags: ${fs}`,[o+12,o+14]),node(`Window: ${wn}`,[o+14,o+16]),node(`Payload length: ${pl}`,[o+hl,e])]));
+    if(pl>0){
+      const pb=d.subarray(o+hl,e), s=TD.decode(pb.subarray(0,400));
+      const hm=/^(GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH|CONNECT) (\S+) HTTP\/[\d.]+|^HTTP\/[\d.]+ (\d{3})/.exec(s);
+      if(hm){
+        pr.add('http'); proto='HTTP'; info=s.split('\r\n')[0];
+        const h=/\r\nHost: ([^\r\n]+)/i.exec(s);
+        f['http.request.method']=hm[1]||''; f['http.request.uri']=hm[2]||''; f['http.host']=h?h[1]:''; f['http.response.code']=hm[3]?+hm[3]:0;
+      } else if(pb[0]===0x16&&pb[1]===3){
+        const ht=pb[5]; pr.add('tls'); proto='TLSv1.'+(pb[2]-1); f['tls.handshake.type']=ht;
+        info=(ht===1?'Client Hello':ht===2?'Server Hello':'Handshake')+` (record ${pl} bytes)`;
+      }
+    }
+  }
+  function udp(o,e){
+    const sp=u16(o), dp=u16(o+2), ln=u16(o+4);
+    Object.assign(f,{'udp.srcport':sp,'udp.dstport':dp,'udp.port':[sp,dp],'udp.length':ln});
+    pr.add('udp'); proto='UDP'; info=`${sp} ? ${dp} Len=${Math.max(0,ln-8)}`;
+    tree.push(node(`User Datagram Protocol, Src Port: ${sp}, Dst Port: ${dp}`,[o,o+8]));
+    if([53,5353].includes(sp)||[53,5353].includes(dp)){ if(o+20<=e) dns(o+8,e); }
+    else if([67,68].includes(sp)||[67,68].includes(dp)){ proto='DHCP'; pr.add('dhcp'); }
+    else if(sp===443||dp===443) proto='QUIC';
+  }
+  function icmp(o,pn){
+    const ty=d[o], cd=d[o+1], v6=pn===58, N4={0:'Echo (ping) reply',3:'Destination unreachable',8:'Echo (ping) request',11:'Time-to-live exceeded'}, N6={128:'Echo request',129:'Echo reply',135:'Neighbor Solicitation',136:'Neighbor Advertisement'};
+    pr.add('icmp'); proto=v6?'ICMPv6':'ICMP'; f['icmp.type']=ty; f['icmp.code']=cd;
+    info=(v6?N6:N4)[ty]||`Type ${ty} Code ${cd}`;
+    if([0,8,128,129].includes(ty)) info+=` id=0x${u16(o+4).toString(16)} seq=${u16(o+6)}`;
+    tree.push(node(`Internet Control Message Protocol: type ${ty}, code ${cd}`,[o,o+4]));
+  }
+  function l4(pn,o,e){
+    if(pn===6&&e>=o+20) tcp(o,e);
+    else if(pn===17&&e>=o+8) udp(o,e);
+    else if(pn===1||pn===58) icmp(o,pn);
+    else { proto='IP proto '+pn; info=`Protocol ${pn}`; }
+  }
+  function ip4(o){
+    const ihl=(d[o]&15)*4, tl=u16(o+2), ttl=d[o+8], pn=d[o+9], s=m4(d,o+12), t=m4(d,o+16);
+    const ff=u16(o+6), frag=ff&0x1fff, mf=(ff>>13)&1;
+    pr.add('ip'); src=s; dst=t;
+    Object.assign(f,{'ip.version':4,'ip.src':s,'ip.dst':t,'ip.addr':[s,t],'ip.ttl':ttl,'ip.proto':pn,'ip.len':tl,'ip.flags.mf':mf,'ip.frag_offset':frag});
+    tree.push(node(`Internet Protocol Version 4, Src: ${s}, Dst: ${t}`,[o,o+ihl],[
+      node(`Total Length: ${tl}`,[o+2,o+4]),node(`Time to Live: ${ttl}`,[o+8,o+9]),
+      node(`Protocol: ${pn}`,[o+9,o+10]),node(`Source: ${s}`,[o+12,o+16]),node(`Destination: ${t}`,[o+16,o+20])]));
+    proto='IPv4'; info=`IP protocol ${pn}`;
+    if(frag||mf){ info=`Fragmented IP protocol (proto=${pn}, offset=${frag*8})`; return; }
+    l4(pn,o+ihl,tl?Math.min(d.length,o+tl):d.length);
+  }
+  function ip6(o){
+    let nh=d[o+6], q=o+40; const s=m6(d,o+8), t=m6(d,o+24);
+    pr.add('ipv6'); src=s; dst=t;
+    Object.assign(f,{'ipv6.src':s,'ipv6.dst':t,'ipv6.addr':[s,t],'ipv6.nxt':nh,'ipv6.hlim':d[o+7]});
+    tree.push(node(`Internet Protocol Version 6, Src: ${s}, Dst: ${t}`,[o,o+40]));
+    while([0,43,60].includes(nh)&&q+2<=d.length){ nh=d[q]; q+=(d[q+1]+1)*8; }
+    proto='IPv6'; info=`IPv6 next header ${nh}`; l4(nh,q,d.length);
+  }
+  function arp(o){
+    const op=u16(o+6), sh=mac(d,o+8), sp=m4(d,o+14), th=mac(d,o+18), tp=m4(d,o+24);
+    pr.add('arp'); proto='ARP';
+    Object.assign(f,{'arp.opcode':op,'arp.src.hw_mac':sh,'arp.src.proto_ipv4':sp,'arp.dst.hw_mac':th,'arp.dst.proto_ipv4':tp});
+    info=op===1?`Who has ${tp}? Tell ${sp}`:`${sp} is at ${sh}`;
+    tree.push(node(`Address Resolution Protocol (${op===1?'request':'reply'})`,[o,o+28],[node(`Sender IP: ${sp}`,[o+14,o+18]),node(`Target IP: ${tp}`,[o+24,o+28])]));
+  }
+
+  // link layer
+  if(L===1&&d.length>=14){
+    const a=mac(d,6), b=mac(d,0); src=a; dst=b; pr.add('eth');
+    f['eth.src']=a; f['eth.dst']=b; f['eth.addr']=[a,b];
+    et=u16(12); o=14;
+    tree.push(node(`Ethernet II, Src: ${a}, Dst: ${b}`,[0,14],[node(`Destination: ${b}`,[0,6]),node(`Source: ${a}`,[6,12]),node(`Type: 0x${et.toString(16).padStart(4,'0')}`,[12,14])]));
+    while(et===0x8100||et===0x88a8){ f['vlan.id']=u16(o)&0xfff; pr.add('vlan'); et=u16(o+2); o+=4; }
+  } else if(L===113&&d.length>=16){ et=u16(14); o=16; pr.add('sll'); }
+  else if([101,12,228].includes(L)&&d.length){ et=(d[0]>>4)===6?0x86dd:0x0800; }
+
+  if(et===0x0800&&d.length>=o+20) ip4(o);
+  else if(et===0x86dd&&d.length>=o+40) ip6(o);
+  else if(et===0x0806&&d.length>=o+28) arp(o);
+  else if(et>=0){ proto='0x'+et.toString(16); info=`Ethertype 0x${et.toString(16)}`; }
+  else info='Unsupported link type '+L;
+
+  tree.unshift(node(`Frame ${no}: ${p.orig} bytes on wire (${d.length} captured)`,[0,d.length],[node(`Arrival time: ${new Date(p.t*1000).toISOString()}`,[0,0])]));
+  return {no,t:p.t,orig:p.orig,link:L,raw:d,src,dst,proto,info,f,protos:pr,tree,bg:null,fg:null};
+}
+
+/* ---------- display filter language (Wireshark-style subset) ---------- */
+const CMPF={'==':(a,b)=>a===b,'!=':(a,b)=>a!==b,'>':(a,b)=>a>b,'<':(a,b)=>a<b,'>=':(a,b)=>a>=b,'<=':(a,b)=>a<=b};
+const vals=(p,w)=>{const v=p.f[w];return v===undefined?[]:Array.isArray(v)?v:[v];};
+const ip4n=s=>{const q=/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(s);return q?((+q[1]<<24)|(+q[2]<<16)|(+q[3]<<8)|+q[4])>>>0:null;};
+function cmp(w,o,v,str){
+  const isRe=o==='matches', isCt=o==='contains', base=o==='!='?'==':o;
+  const num=!str&&/^(0x[\da-f]+|\d+)$/i.test(v)?Number(v):null;
+  const cidr=!str&&v.includes('/')?v.split('/'):null;
+  const net=cidr?ip4n(cidr[0]):null, mask=cidr&&+cidr[1]?(~0<<(32-+cidr[1]))>>>0:0;
+  const rx=isRe?new RegExp(v,'i'):null;
+  const test=x=>{
+    if(isCt) return String(x).toLowerCase().includes(v.toLowerCase());
+    if(isRe) return rx.test(String(x));
+    if(net!==null){ const a=typeof x==='string'?ip4n(x):null; return a!==null&&((a&mask)>>>0)===((net&mask)>>>0); }
+    if(num!==null&&typeof x==='number') return CMPF[base](x,num);
+    return CMPF[base](String(x).toLowerCase(),v.toLowerCase());
+  };
+  if(w==='frame'&&isCt) return p=>String.fromCharCode(...p.raw.subarray(0,2000)).toLowerCase().includes(v.toLowerCase());
+  return p=>{const vs=vals(p,w); return o==='!='?vs.length>0&&!vs.some(test):vs.some(test);};
+}
+function compile(src){
+  const T=src.match(/"(?:[^"\\]|\\.)*"|&&|\|\||!=|==|>=|<=|[()!<>]|[^\s()!=<>&|"]+/g)||[]; let i=0;
+  const pk=()=>T[i], eat=()=>T[i++];
+  const or=()=>{let a=and();while(pk()==='||'||pk()==='or'){eat();const x=a,y=and();a=p=>x(p)||y(p);}return a;};
+  const and=()=>{let a=un();while(pk()==='&&'||pk()==='and'){eat();const x=a,y=un();a=p=>x(p)&&y(p);}return a;};
+  const un=()=>{
+    const t=pk();
+    if(t==='!'||t==='not'){eat();const x=un();return p=>!x(p);}
+    if(t==='('){eat();const x=or();if(eat()!==')')throw Error('Missing )');return x;}
+    return term();
+  };
+  const term=()=>{
+    const w=eat();
+    if(w===undefined||/^(\)|&&|\|\||and|or|==|!=|[<>]=?)$/.test(w)) throw Error('Unexpected '+(w||'end of filter'));
+    const o=pk();
+    if(o&&(Object.hasOwn(CMPF,o)||o==='contains'||o==='matches')){
+      eat(); let v=eat(); if(v===undefined) throw Error('Missing value after '+o);
+      const str=v[0]==='"'; if(str) v=v.slice(1,-1);
+      return cmp(w,o,v,str);
+    }
+    return p=>p.protos.has(w)||vals(p,w).length>0;
+  };
+  if(!T.length) return ()=>true;
+  const f=or(); if(i<T.length) throw Error('Unexpected '+T[i]); return f;
+}
+
+/* ---------- state, coloring, rendering ---------- */
+function colorize(){
+  const C=rules.map(r=>{ if(!r.f.trim()) return null; try{ return {p:compile(r.f),bg:r.bg,fg:r.fg,on:r.on}; }catch(e){ return null; } });
+  for(const p of PK){
+    p.bg=p.fg=null;
+    for(const c of C){ if(c&&c.on&&c.p(p)){ p.bg=c.bg; p.fg=c.fg; break; } }
+  }
+}
+function applyFilter(){
+  const s=$('flt').value.trim();
+  try{ pred=compile(s); $('flt').className=s?'ok':''; $('flt').title=''; }
+  catch(e){ $('flt').className='bad'; $('flt').title=e.message; return; }
+  VIS=PK.filter(pred); sel=VIS.length?0:-1;
+  drawList(); showSel(); status();
+}
+function status(){
+  $('st').textContent=PK.length?`${fileName}: ${PK.length.toLocaleString()} packets, ${VIS.length.toLocaleString()} displayed. Parsed locally, nothing uploaded.`:'Open a capture (.pcap, .pcapng, .cap) or drop it here. Everything runs locally in your browser.';
+}
+function drawList(){
+  const L=$('list'), R=$('rows');
+  R.style.height=VIS.length*RH+'px';
+  const start=Math.max(0,Math.floor((L.scrollTop-24)/RH)-2), end=Math.min(VIS.length,start+Math.ceil(L.clientHeight/RH)+6);
+  let h='';
+  for(let i=start;i<end;i++){
+    const p=VIS[i], s=i===sel;
+    const st=s?'':(p.bg?`background:${p.bg};color:${p.fg};`:'background:#fff;');
+    h+=`<div class="g r${s?' sel':''}" data-i="${i}" style="top:${i*RH}px;${st}"><div>${p.no}</div><div>${p.f['frame.time_relative'].toFixed(6)}</div><div>${esc(p.src)}</div><div>${esc(p.dst)}</div><div>${esc(p.proto)}</div><div>${p.orig}</div><div>${esc(p.info)}</div></div>`;
+  }
+  R.innerHTML=h;
+}
+const tv=ns=>ns.map(x=>{
+  const r=x.r?` data-r="${x.r}"`:'';
+  return x.c.length?`<details open><summary${r}>${esc(x.t)}</summary>${tv(x.c)}</details>`:`<div class="leaf"${r}>${esc(x.t)}</div>`;
+}).join('');
+function drawHex(p,range){
+  const d=p.raw; let h='';
+  for(let r=0;r<d.length;r+=16){
+    let x='',a='';
+    for(let j=0;j<16;j++){
+      const k=r+j;
+      if(k<d.length){
+        const c=d[k], on=range&&k>=range[0]&&k<range[1];
+        x+=`<span${on?' class=hl':''}>${c.toString(16).padStart(2,'0')}</span> `;
+        a+=`<span${on?' class=hl':''}>${c>31&&c<127?esc(String.fromCharCode(c)):'.'}</span>`;
+      } else x+='   ';
+      if(j===7) x+=' ';
+    }
+    h+=`<div>${r.toString(16).padStart(4,'0')}  ${x} ${a}</div>`;
+  }
+  $('hex').innerHTML=h;
+}
+function showSel(){
+  const p=VIS[sel];
+  if(!p){ $('det').innerHTML=''; $('hex').innerHTML=''; drawList(); return; }
+  $('det').innerHTML=tv(p.tree); hl=null; drawHex(p,null);
+  const L=$('list'), y=sel*RH+24;
+  if(y<L.scrollTop) L.scrollTop=y-24;
+  else if(y+RH>L.scrollTop+L.clientHeight) L.scrollTop=y+RH-L.clientHeight;
+  drawList();
+}
+function load(buf){
+  const packets=parseCap(buf); PK=[]; seen.clear();
+  const t0=packets.length?packets[0].t:0;
+  packets.forEach((p,i)=>{ const x=dissect(p,i+1); x.f['frame.time_relative']=p.t-t0; PK.push(x); });
+  colorize(); applyFilter();
+}
+function openFile(file){
+  if(!file) return;
+  fileName=file.name; $('st').textContent='Parsing '+file.name+'...';
+  file.arrayBuffer().then(load).catch(e=>{ alert('Could not read capture: '+e.message); status(); });
+}
+function save(blob,name){
+  const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=name;
+  document.body.append(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+function exportPcap(){
+  if(!VIS.length) return alert('No displayed packets to export.');
+  const gh=new ArrayBuffer(24), g=new DataView(gh);
+  g.setUint32(0,0xa1b2c3d4,true); g.setUint16(4,2,true); g.setUint16(6,4,true); g.setUint32(16,65535,true); g.setUint32(20,VIS[0].link,true);
+  const parts=[gh];
+  for(const p of VIS){
+    const h=new ArrayBuffer(16), v=new DataView(h), sec=Math.floor(p.t);
+    v.setUint32(0,sec,true); v.setUint32(4,Math.round((p.t-sec)*1e6),true);
+    v.setUint32(8,p.raw.length,true); v.setUint32(12,p.orig,true);
+    parts.push(h,p.raw);
+  }
+  save(new Blob(parts,{type:'application/vnd.tcpdump.pcap'}),'filtered-'+fileName.replace(/\.[^.]+$/,'')+'.pcap');
+}
+function renderRules(){
+  $('rl').innerHTML=rules.map((r,i)=>`<div class="rr"><input type="checkbox" data-k="on" data-i="${i}" ${r.on?'checked':''}><span>${esc(r.n)}</span><input type="text" data-k="f" data-i="${i}" value="${esc(r.f)}" placeholder="display filter"><input type="color" data-k="bg" data-i="${i}" value="${r.bg}"><input type="color" data-k="fg" data-i="${i}" value="${r.fg}"><button data-del="${i}" title="Delete">x</button></div>`).join('');
+}
+
+/* ---------- events ---------- */
+$('open').onclick=()=>$('file').click();
+$('file').onchange=e=>openFile(e.target.files[0]);
+$('apply').onclick=applyFilter;
+$('flt').onkeydown=e=>{ if(e.key==='Enter') applyFilter(); };
+$('clr').onclick=()=>{ $('flt').value=''; applyFilter(); };
+$('exp').onclick=exportPcap;
+$('colorf').onclick=()=>{
+  const s=$('flt').value.trim();
+  if(!s) return alert('Type a display filter first, then click Color by filter.');
+  rules.unshift({n:s,f:s,bg:PAL[rules.length%PAL.length],fg:'#000000',on:true});
+  colorize(); drawList(); renderRules(); $('rules').style.display='flex';
+};
+$('rulesBtn').onclick=()=>{ renderRules(); $('rules').style.display='flex'; };
+$('closer').onclick=()=>$('rules').style.display='none';
+$('addr').onclick=()=>{ rules.push({n:'New rule',f:'',bg:'#ffffff',fg:'#000000',on:true}); renderRules(); };
+$('resetr').onclick=()=>{ rules=DEF.map(mk); renderRules(); colorize(); drawList(); };
+$('rl').addEventListener('input',e=>{
+  const t=e.target, i=+t.dataset.i, k=t.dataset.k;
+  if(!k) return;
+  rules[i][k]=k==='on'?t.checked:t.value;
+  if(k==='f'){ try{ if(t.value.trim()) compile(t.value); t.classList.remove('bad'); }catch(_){ t.classList.add('bad'); return; } }
+  colorize(); drawList();
+});
+$('rl').addEventListener('click',e=>{
+  const i=e.target.dataset.del; if(i===undefined) return;
+  rules.splice(+i,1); renderRules(); colorize(); drawList();
+});
+$('rows').onclick=e=>{
+  const r=e.target.closest('.r'); if(!r) return;
+  sel=+r.dataset.i; showSel();
+};
+$('det').onclick=e=>{
+  const el=e.target.closest('[data-r]'); if(!el||!el.dataset.r||!VIS[sel]) return;
+  const [a,b]=el.dataset.r.split(',').map(Number);
+  drawHex(VIS[sel],[a,b]);
+};
+$('list').addEventListener('scroll',()=>drawList());
+addEventListener('keydown',e=>{
+  const tg=e.target;
+  if(tg.tagName==='INPUT'&&tg.type!=='checkbox'&&tg.type!=='color') return;
+  if(!VIS.length) return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault(); sel=Math.min(VIS.length-1,Math.max(0,sel+(e.key==='ArrowDown'?1:-1))); showSel();
+  }
+});
+document.body.ondragover=e=>e.preventDefault();
+document.body.ondrop=e=>{ e.preventDefault(); openFile(e.dataTransfer.files[0]); };
+status();
+</script>
+</body>
+</html>
